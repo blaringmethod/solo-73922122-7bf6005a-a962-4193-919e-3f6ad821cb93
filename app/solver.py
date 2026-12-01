@@ -21,10 +21,32 @@ Rules encoded here
 The solver enumerates every possible common target height (at most
 1 + T + T*(T+1)/2 values per foot, T <= 4, so the intersection is tiny) and
 runs a small dynamic program over per-type stock usage for each target.
+
+Two-phase solving with a one-entry process cache
+------------------------------------------------
+The work splits cleanly into:
+
+* **prepare** — everything that depends on foot state (heights, tightening,
+  actual stacks) and on the shim *catalogue* (ids, labels, thicknesses) but
+  **not** on ``total_pieces``: input validation, candidate common heights and
+  the per-foot/per-target stack options.
+* **select** — the stock-constrained dynamic program, which only reads the
+  per-type ``total_pieces``.
+
+When the carpenter tops up a box of shims and re-opens a sheet, nothing but
+the stock numbers changed, so the prepared problem is reused and only the
+DP runs again.  This also covers a previously stock-infeasible sheet: the
+same prepared problem is re-selected against the new stock.
+
+``_problem_cache`` holds at most one prepared problem (plus the fingerprint
+it was built for).  Any change to a foot, to a thickness, or to the catalogue
+changes the fingerprint, evicts the old entry and forces a fresh prepare, so
+every sheet always reflects the current on-site reality.
 """
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -80,6 +102,30 @@ class SolveOutcome:
     reason: str | None
 
 
+@dataclass(frozen=True)
+class PreparedProblem:
+    """Stock-independent intermediate result of the prepare phase.
+
+    ``options_by_target`` maps every candidate common height to the list of
+    stack options (index tuples into ``shims``) available for each foot at
+    that height.  The select phase never re-enumerates stacks; it only runs
+    the usage DP against the stock handed to it.
+
+    ``shims`` here describes the catalogue only (ids, labels, thicknesses);
+    ``total_pieces`` is deliberately ignored by the cache because the same
+    prepared problem must serve every stock level.  The live stock is passed
+    separately to :func:`select`.
+    """
+
+    feet: tuple[FootSpec, ...]
+    shims: tuple[ShimTypeSpec, ...]
+    shim_index: dict[int, int]
+    candidate_heights: tuple[int, ...]
+    # target -> tuple of per-foot option lists; each option is a tuple of
+    # shim indices in 0..len(shims)-1, length 0..2, non-decreasing.
+    options_by_target: dict[int, tuple[tuple[tuple[int, ...], ...], ...]]
+
+
 def _possible_adds(shims: tuple[ShimTypeSpec, ...]) -> set[int]:
     adds: set[int] = {0}
     for shim in shims:
@@ -124,18 +170,14 @@ def _actual_indices(
         return None
 
 
-def solve(
-    foot_specs: Iterable[FootSpec], shim_specs: Iterable[ShimTypeSpec]
-) -> SolveOutcome:
-    """Compute the best shim sheet.
+def _validate(
+    feet: tuple[FootSpec, ...], shims: tuple[ShimTypeSpec, ...]
+) -> dict[int, int]:
+    """Structural validation shared by every entry point.
 
-    Returns ``SolveOutcome(plan=None, ...)`` when no valid arrangement exists;
-    the reason is meant for humans and the actual records are never touched.
-    Raises ``ValueError`` for structurally invalid input.
+    Raises ``ValueError`` for structurally invalid input and returns the
+    shim-id -> positional-index map on success.
     """
-    feet = tuple(foot_specs)
-    shims = tuple(shim_specs)
-
     if not feet:
         raise ValueError("至少需要一个板脚")
     shim_index: dict[int, int] = {}
@@ -154,9 +196,52 @@ def solve(
             raise ValueError("每脚实际叠法最多两片")
         if _actual_indices(foot, shim_index) is None:
             raise ValueError("实际叠法引用了不存在的垫片型号")
+    return shim_index
+
+
+def _fingerprint(
+    feet: tuple[FootSpec, ...], shims: tuple[ShimTypeSpec, ...]
+) -> tuple:
+    """Identity of a prepared problem.
+
+    Deliberately excludes ``total_pieces``: a stock-only change must hit the
+    cache.  Every field that influences stack enumeration or the kept/rework
+    comparison (heights, tightening, actual stacks, shim ids, labels and
+    thicknesses) is included, so any on-site change evicts the entry.
+    """
+    return (
+        tuple(
+            (
+                f.id,
+                f.label,
+                f.unshimmed_height_dmm,
+                f.tightened,
+                tuple(sorted(f.actual_stack)),
+            )
+            for f in feet
+        ),
+        tuple(
+            (s.id, s.label, s.thickness_dmm)
+            for s in shims
+        ),
+    )
+
+
+def prepare(
+    foot_specs: Iterable[FootSpec], shim_specs: Iterable[ShimTypeSpec]
+) -> PreparedProblem:
+    """Stock-independent half of the solve.
+
+    Validates the input, normalises stack order, enumerates the common
+    candidate heights and precomputes every per-foot stack option for each
+    candidate.  Raises ``ValueError`` for structurally invalid input.
+    """
+    feet = tuple(foot_specs)
+    shims = tuple(shim_specs)
+    shim_index = _validate(feet, shims)
 
     # Normalise stack order once so comparisons are order-insensitive.
-    feet = tuple(
+    normalised_feet = tuple(
         FootSpec(
             id=f.id,
             label=f.label,
@@ -170,9 +255,55 @@ def solve(
     # Every foot must reach the target, so a candidate target is valid only if
     # (target - unshimmed height) is a sum of at most two shims for every foot.
     adds = _possible_adds(shims)
-    candidate_sets = [{f.unshimmed_height_dmm + a for a in adds} for f in feet]
-    candidates = set.intersection(*candidate_sets)
-    candidate_heights = tuple(sorted(candidates))
+    candidate_sets = [
+        {f.unshimmed_height_dmm + a for a in adds} for f in normalised_feet
+    ]
+    candidate_heights = tuple(sorted(set.intersection(*candidate_sets)))
+
+    options_by_target: dict[int, tuple[tuple[tuple[int, ...], ...], ...]] = {}
+    for target in candidate_heights:
+        per_foot: list[tuple[tuple[int, ...], ...]] = []
+        for foot in normalised_feet:
+            opts = tuple(
+                _stack_options(target - foot.unshimmed_height_dmm, shims)
+            )
+            # Candidates were built from these sums, so an empty option list
+            # cannot happen; keep the guard defensive anyway.
+            if not opts:
+                break
+            per_foot.append(opts)
+        else:
+            options_by_target[target] = tuple(per_foot)
+
+    return PreparedProblem(
+        feet=normalised_feet,
+        shims=shims,
+        shim_index=shim_index,
+        candidate_heights=candidate_heights,
+        options_by_target=options_by_target,
+    )
+
+
+def select(
+    problem: PreparedProblem,
+    stock: Iterable[int] | None = None,
+) -> SolveOutcome:
+    """Stock-dependent half: run the usage DP over a prepared problem.
+
+    ``stock`` gives the current ``total_pieces`` per shim in the same order
+    as ``problem.shims``.  When omitted, the stock carried by the prepared
+    problem's own specs is used (handy for one-shot, non-cached solving).
+    """
+    feet = problem.feet
+    shims = problem.shims
+    candidate_heights = problem.candidate_heights
+
+    if stock is None:
+        stock_values = tuple(s.total_pieces for s in shims)
+    else:
+        stock_values = tuple(stock)
+    if len(stock_values) != len(shims):
+        raise ValueError("库存向量与垫片型号数量不一致")
 
     if not candidate_heights:
         return SolveOutcome(
@@ -181,20 +312,18 @@ def solve(
 
     # Stock caps: a type is never used more than its stock, nor more than
     # 2 pieces per foot.  Capping keeps the DP state space tiny.
-    caps = tuple(min(s.total_pieces, MAX_PIECES_PER_FOOT * len(feet)) for s in shims)
+    caps = tuple(
+        min(total, MAX_PIECES_PER_FOOT * len(feet))
+        for total in stock_values
+    )
     zero_state = tuple(0 for _ in shims)
 
     best_key: tuple | None = None
     best_plan: Plan | None = None
 
     for target in candidate_heights:
-        options_per_foot: list[list[tuple[int, ...]]] = []
-        for foot in feet:
-            opts = _stack_options(target - foot.unshimmed_height_dmm, shims)
-            if not opts:  # defensive; candidates were built from these sums
-                break
-            options_per_foot.append(opts)
-        if len(options_per_foot) != len(feet):
+        options_per_foot = problem.options_by_target.get(target)
+        if options_per_foot is None:  # defensive: see prepare()
             continue
 
         # usage vector -> (rework cost, chosen index-tuples per foot)
@@ -202,7 +331,9 @@ def solve(
             zero_state: (0, [])
         }
         for foot, options in zip(feet, options_per_foot):
-            next_states: dict[tuple[int, ...], tuple[int, list[tuple[int, ...]]]] = {}
+            next_states: dict[
+                tuple[int, ...], tuple[int, list[tuple[int, ...]]]
+            ] = {}
             for usage, (cost, path) in states.items():
                 for option in options:
                     counts = list(usage)
@@ -278,3 +409,82 @@ def solve(
             "可行目标高度存在，但各型号垫片的总片数不足，无法完成配垫",
         )
     return SolveOutcome(best_plan, candidate_heights, None)
+
+
+# --------------------------------------------------------------------- cache
+#
+# At most one prepared problem lives in the process.  A stock-only change
+# (PATCH /shim-types/{id} on total_pieces, i.e. the carpenter adding a box)
+# keeps the same fingerprint and reuses the prepared enumeration; any other
+# change produces a new fingerprint and replaces the single cached entry.
+
+
+@dataclass
+class _CacheEntry:
+    fingerprint: tuple
+    problem: PreparedProblem
+
+
+class _ProblemCache:
+    """Process-wide, single-entry, thread-safe prepared-problem cache."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entry: _CacheEntry | None = None
+
+    def get_or_prepare(
+        self,
+        feet: tuple[FootSpec, ...],
+        shims: tuple[ShimTypeSpec, ...],
+    ) -> PreparedProblem:
+        key = _fingerprint(feet, shims)
+        with self._lock:
+            entry = self._entry
+            if entry is not None and entry.fingerprint == key:
+                return entry.problem
+        # Prepare outside the lock: it is pure CPU work and must not serialise
+        # concurrent sheet requests that miss the cache.
+        problem = prepare(feet, shims)
+        with self._lock:
+            # Always overwrite: the cache keeps at most the latest problem.
+            self._entry = _CacheEntry(fingerprint=key, problem=problem)
+            return problem
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entry = None
+
+
+_problem_cache = _ProblemCache()
+
+
+def solve_cached(
+    foot_specs: Iterable[FootSpec], shim_specs: Iterable[ShimTypeSpec]
+) -> SolveOutcome:
+    """Solve using the one-entry process cache.
+
+    Behaviour is identical to :func:`solve`; only the prepare work is skipped
+    when nothing but shim stock changed since the previous call.
+    """
+    feet = tuple(foot_specs)
+    shims = tuple(shim_specs)
+    # Validation runs first (raises ValueError) and double-checks the stock
+    # fields, which are intentionally absent from the cache fingerprint.
+    _validate(feet, shims)
+    problem = _problem_cache.get_or_prepare(feet, shims)
+    # The cached preparation is stock-independent; feed it the live stock.
+    return select(problem, tuple(s.total_pieces for s in shims))
+
+
+def solve(
+    foot_specs: Iterable[FootSpec], shim_specs: Iterable[ShimTypeSpec]
+) -> SolveOutcome:
+    """Compute the best shim sheet without touching the process cache.
+
+    Returns ``SolveOutcome(plan=None, ...)`` when no valid arrangement exists;
+    the reason is meant for humans and the actual records are never touched.
+    Raises ``ValueError`` for structurally invalid input.
+    """
+    shims = tuple(shim_specs)
+    problem = prepare(foot_specs, shims)
+    return select(problem, tuple(s.total_pieces for s in shims))

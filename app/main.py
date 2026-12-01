@@ -424,6 +424,11 @@ def create_sheet(db: Session = Depends(get_db)):
     * 目标：先尽量减少返工脚数，再尽量减少垫片总片数
     * 保留原叠法的紧固脚继续占用其已实装垫片
     * 只出建议，不改实装记录；无解时同样保留单据并说明原因
+
+    求解分两段：与库存无关的叠法枚举（prepare）在进程内只缓存一套，
+    仅改垫片总片数（补料/减料）时直接复用、按新库存重跑选方案；
+    板脚高度、紧固状态、实装叠法或垫片厚度一变，缓存即失效并重算，
+    保证每张单都反映当前实况。每次调用都落一张新单（含无解单）。
     """
     feet = db.scalars(select(Foot).order_by(Foot.id)).all()
     shims = _shim_specs(db)
@@ -458,7 +463,7 @@ def create_sheet(db: Session = Depends(get_db)):
         outcome: solver.SolveOutcome | None = None
     else:
         try:
-            outcome = solver.solve([_foot_spec(f) for f in feet], shims)
+            outcome = solver.solve_cached([_foot_spec(f) for f in feet], shims)
         except ValueError as exc:  # malformed stored data should not 500
             outcome = None
             reason = f"数据不完整，无法配垫：{exc}"
